@@ -28,7 +28,7 @@ jobs:
           $zip = 'HyperFrame-2.0-Windows.zip'
           if (!(Test-Path $zip)) { throw "Upload the original HyperFrame-2.0-Windows.zip to the repository root." }
           $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actual -ne '704e67f8ad75bc6749fde3107a2fb23445bd8aec0ea35f4ab33dfbcb213cf3d3') { throw "Source ZIP SHA-256 mismatch: $actual" }
+          if ($actual -ne '141de8adace0019283df568c6e1dd1e2ac73fedd06a076688c8cf3236a343947') { throw "Source ZIP SHA-256 mismatch: $actual" }
           Expand-Archive -LiteralPath $zip -DestinationPath 'build-source' -Force
           if (!(Test-Path 'build-source/HyperFrame_2.0/hyperframe.py')) { throw 'Missing application source' }
 
@@ -56,6 +56,7 @@ jobs:
       - name: Validate video and audio processing
         working-directory: build-source/HyperFrame_2.0
         run: |
+          Get-Command ffmpeg,ffprobe -ErrorAction Stop | Out-Null
           python test_core.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
