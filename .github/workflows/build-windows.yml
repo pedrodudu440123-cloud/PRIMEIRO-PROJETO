@@ -1,96 +1,135 @@
-name: Build HyperFrame Windows installer
+name: HyperFrame 2.0 - Windows Setup
 
 on:
   push:
     branches: [main]
+    paths: ['HyperFrame-2.0-Windows.zip']
   workflow_dispatch:
 
 permissions:
   contents: write
 
-env:
-  PYTHON_VERSION: "3.12"
-  APP_VERSION: "1.4.0"
+concurrency:
+  group: hyperframe-2-windows
+  cancel-in-progress: false
 
 jobs:
-  build-windows:
-    name: Build x64 Setup.exe
+  build:
     runs-on: windows-latest
     timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
     steps:
-      - name: Checkout source package
-        uses: actions/checkout@v4
-
-      - name: Extract HyperFrame source
-        shell: pwsh
+      - uses: actions/checkout@v4
+      - name: Validate and extract exact source ZIP
         run: |
-          $parts = Get-ChildItem ".source-parts\part-*.b64" | Sort-Object Name
-          if ($parts.Count -ne 13) { throw "Expected 13 source chunks, found $($parts.Count)" }
-          $stream = [System.IO.MemoryStream]::new()
-          foreach ($part in $parts) {
-            $bytes = [Convert]::FromBase64String((Get-Content $part.FullName -Raw).Trim())
-            $stream.Write($bytes, 0, $bytes.Length)
-          }
-          [IO.File]::WriteAllBytes("hyperframe-source.tar.gz", $stream.ToArray())
-          $stream.Dispose()
-          tar -xzf hyperframe-source.tar.gz -C .
-          if (!(Test-Path "HyperFrame_Windows\hyperframe.py")) { throw "Source package missing hyperframe.py" }
-          $bat = "HyperFrame_Windows\build_windows.bat"
-          $batText = Get-Content $bat -Raw
-          $batText = $batText.Replace("echo O build encontrou um erro. Leia as mensagens acima e tente novamente.`r`npause`r`nexit /b 1", "echo O build encontrou um erro. Leia as mensagens acima e tente novamente.`r`nif not defined CI pause`r`nexit /b 1")
-          Set-Content -Path $bat -Value $batText -NoNewline
+          $ErrorActionPreference = 'Stop'
+          $zip = 'HyperFrame-2.0-Windows.zip'
+          if (!(Test-Path $zip)) { throw "Upload the original HyperFrame-2.0-Windows.zip to the repository root." }
+          $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne '704e67f8ad75bc6749fde3107a2fb23445bd8aec0ea35f4ab33dfbcb213cf3d3') { throw "Source ZIP SHA-256 mismatch: $actual" }
+          Expand-Archive -LiteralPath $zip -DestinationPath 'build-source' -Force
+          if (!(Test-Path 'build-source/HyperFrame_2.0/hyperframe.py')) { throw 'Missing application source' }
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
-          python-version: ${{ env.PYTHON_VERSION }}
-          cache: pip
-          cache-dependency-path: HyperFrame_Windows/requirements.txt
+          python-version: '3.12'
 
-      - name: Install Inno Setup 7
-        shell: pwsh
+      - name: Install isolated build dependencies
+        working-directory: build-source/HyperFrame_2.0
         run: |
-          choco install innosetup -y --no-progress
-          $candidates = @(
-            "$env:ProgramFiles\Inno Setup 7\ISCC.exe",
-            "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe",
-            "$env:ProgramFiles(x86)\Inno Setup 6\ISCC.exe",
-            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          python -m pip install --disable-pip-version-check -r requirements-build.txt "numpy==1.26.4"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m pip check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m py_compile hyperframe.py audio_capture.py prepare_ffmpeg.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Prepare and verify bundled FFmpeg
+        working-directory: build-source/HyperFrame_2.0
+        run: |
+          python prepare_ffmpeg.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          (Resolve-Path 'runtime/ffmpeg/bin').Path | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Validate video and audio processing
+        working-directory: build-source/HyperFrame_2.0
+        run: |
+          python test_core.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Compile Windows x64 application
+        working-directory: build-source/HyperFrame_2.0
+        run: |
+          python -m PyInstaller --noconfirm --clean --windowed --onedir --name HyperFrame --icon "assets/hyperframe.ico" --add-data "assets;assets" --collect-all customtkinter --collect-all PIL --collect-all soundcard --collect-all cffi --collect-all numpy --hidden-import _cffi_backend --hidden-import audio_capture hyperframe.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!(Test-Path 'dist/HyperFrame/HyperFrame.exe')) { throw 'HyperFrame.exe not created' }
+
+      - name: Install Inno Setup and build single installer
+        working-directory: build-source/HyperFrame_2.0
+        run: |
+          choco upgrade innosetup -y --no-progress
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $paths = @(
+            "$env:ProgramFiles/Inno Setup 7/ISCC.exe",
+            "${env:ProgramFiles(x86)}/Inno Setup 7/ISCC.exe",
+            "$env:ProgramFiles/Inno Setup 6/ISCC.exe",
+            "${env:ProgramFiles(x86)}/Inno Setup 6/ISCC.exe"
           )
-          if (-not ($candidates | Where-Object { Test-Path $_ })) { throw "ISCC.exe was not found after Inno Setup installation." }
+          $iscc = $paths | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (!$iscc) { throw 'Inno Setup compiler not found' }
+          & $iscc 'installer/HyperFrame.iss'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $setup = Get-Item 'release/HyperFrame-Setup-2.0.0.exe'
+          if ($setup.Length -lt 1000000) { throw 'Installer unexpectedly small' }
+          Get-FileHash $setup.FullName -Algorithm SHA256
 
-      - name: Build application and single-file installer
-        shell: cmd
-        working-directory: HyperFrame_Windows
-        run: build_windows.bat
-        env:
-          CI: "true"
-
-      - name: Verify installer exists
-        shell: pwsh
+      - name: Smoke test installation and bundled runtime
+        working-directory: build-source/HyperFrame_2.0
         run: |
-          $setup = "HyperFrame_Windows\release\HyperFrame-Setup-${{ env.APP_VERSION }}.exe"
-          if (!(Test-Path $setup)) { throw "Expected installer was not generated: $setup" }
-          Get-Item $setup | Format-List Name,Length,LastWriteTime
-          Get-FileHash $setup -Algorithm SHA256
+          $setup = (Resolve-Path 'release/HyperFrame-Setup-2.0.0.exe').Path
+          $target = Join-Path $env:RUNNER_TEMP 'HyperFrameSmokeTest'
+          $install = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',("/DIR=" + '"' + $target + '"')) -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Installer failed: $($install.ExitCode)" }
+          $exe = Join-Path $target 'HyperFrame.exe'
+          $ffmpeg = Join-Path $target 'ffmpeg/bin/ffmpeg.exe'
+          $ffprobe = Join-Path $target 'ffmpeg/bin/ffprobe.exe'
+          foreach ($file in @($exe,$ffmpeg,$ffprobe)) {
+            if (!(Test-Path $file)) { throw "Missing installed file: $file" }
+          }
+          & $ffmpeg -version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $ffprobe -version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $process = Start-Process -FilePath $exe -WorkingDirectory $target -PassThru
+          try {
+            Start-Sleep -Seconds 12
+            $process.Refresh()
+            $log = Join-Path $env:APPDATA 'HyperFrame/startup_error.log'
+            if (Test-Path $log) { Get-Content $log; throw 'HyperFrame startup error' }
+            if ($process.HasExited) { throw "HyperFrame closed during startup: $($process.ExitCode)" }
+            if ($process.MainWindowHandle -eq 0) { Write-Warning 'No interactive window detected on CI runner; manual GUI test required.' }
+          } finally {
+            if (!$process.HasExited) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }
+          }
 
-      - name: Upload installer artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: HyperFrame-Setup-${{ env.APP_VERSION }}
-          path: HyperFrame_Windows/release/HyperFrame-Setup-${{ env.APP_VERSION }}.exe
+          name: HyperFrame-Setup-2.0.0
+          path: build-source/HyperFrame_2.0/release/HyperFrame-Setup-2.0.0.exe
           if-no-files-found: error
-          retention-days: 30
 
-      - name: Publish prerelease with direct EXE asset
+      - name: Publish validated installer as prerelease
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ env.APP_VERSION }}-beta.1
-          target_commitish: main
-          name: HyperFrame ${{ env.APP_VERSION }} (pré-lançamento)
+          tag_name: v2.0.0-beta.1
+          name: HyperFrame 2.0.0 Beta
           prerelease: true
-          draft: false
           make_latest: false
-          overwrite_files: true
           fail_on_unmatched_files: true
-          files: HyperFrame_Windows/release/HyperFrame-Setup-${{ env.APP_VERSION }}.exe
+          files: build-source/HyperFrame_2.0/release/HyperFrame-Setup-2.0.0.exe
+          body: |
+            Windows 10/11 x64. Python and FFmpeg bundled.
+            Automated installation and media tests required before release.
+            Beta: real game capture, WASAPI devices and hardware encoding still need manual tests on a physical Windows PC.
