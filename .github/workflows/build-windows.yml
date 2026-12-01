@@ -26,10 +26,19 @@ jobs:
         run: |
           $parts = Get-ChildItem ".source-parts\part-*.b64" | Sort-Object Name
           if ($parts.Count -ne 13) { throw "Expected 13 source chunks, found $($parts.Count)" }
-          $combined = ($parts | ForEach-Object { (Get-Content $_.FullName -Raw).Trim() }) -join ""
-          [IO.File]::WriteAllBytes("hyperframe-source.tar.gz", [Convert]::FromBase64String($combined))
+          $stream = [System.IO.MemoryStream]::new()
+          foreach ($part in $parts) {
+            $bytes = [Convert]::FromBase64String((Get-Content $part.FullName -Raw).Trim())
+            $stream.Write($bytes, 0, $bytes.Length)
+          }
+          [IO.File]::WriteAllBytes("hyperframe-source.tar.gz", $stream.ToArray())
+          $stream.Dispose()
           tar -xzf hyperframe-source.tar.gz -C .
           if (!(Test-Path "HyperFrame_Windows\hyperframe.py")) { throw "Source package missing hyperframe.py" }
+          $bat = "HyperFrame_Windows\build_windows.bat"
+          $batText = Get-Content $bat -Raw
+          $batText = $batText.Replace("echo O build encontrou um erro. Leia as mensagens acima e tente novamente.`r`npause`r`nexit /b 1", "echo O build encontrou um erro. Leia as mensagens acima e tente novamente.`r`nif not defined CI pause`r`nexit /b 1")
+          Set-Content -Path $bat -Value $batText -NoNewline
 
       - name: Set up Python
         uses: actions/setup-python@v5
